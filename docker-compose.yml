@@ -3,9 +3,15 @@ services:
     build: .
     image: bambu-signer
     container_name: bambu-signer
+    # Host access, on 127.0.0.1 unless SIGNER_BIND is set (e.g. SIGNER_BIND=0.0.0.0
+    # in .env to accept connections from other machines).
     ports:
-      - "4253:4253"   # TCP line protocol
-      - "8253:8253"   # REST interface (set REST_ENABLED=0 to disable)
+      - "${SIGNER_BIND:-127.0.0.1}:4253:4253"   # TCP line protocol
+      - "${SIGNER_BIND:-127.0.0.1}:8253:8253"   # REST interface (set REST_ENABLED=0 to disable)
+    # Other containers reach the service at bambu-signer:4253 / bambu-signer:8253
+    # by joining this network (declared as external in their compose file).
+    networks:
+      - bambu-signer
     # The plugin's anti-debug needs ptrace + the seccomp-unotify syscall, which
     # Docker's default seccomp/apparmor profiles block.
     security_opt:
@@ -14,3 +20,7 @@ services:
     cap_add:
       - SYS_PTRACE
     restart: unless-stopped
+
+networks:
+  bambu-signer:
+    name: bambu-signer   # fixed name (not project-prefixed) so other projects can join it

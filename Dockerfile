@@ -5,7 +5,7 @@
 # needs. To build/run by hand instead:
 #
 #   docker build -t bambu-signer .
-#   docker run -d -p 4253:4253 -p 8253:8253 \
+#   docker run -d -p 127.0.0.1:4253:4253 -p 127.0.0.1:8253:8253 \
 #       --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
 #       --cap-add=SYS_PTRACE --name bambu-signer bambu-signer
 #

@@ -13,10 +13,25 @@ Build and start (will automatically download the required network plugin):
 docker compose up -d --build
 ```
 
+By default, its ports listen on 127.0.0.1 on the host, so it's not exposed to your network.
+
 Once it's up, request a signature:
 ```bash
 curl -d '{"print": {"sequence_id": "21166","ams_id": 0,"tray_id": 2,"slot_id": 2,"tray_info_idx": "GFA00","setting_id": "","tray_color": "000000FF","nozzle_temp_min": 190,"nozzle_temp_max": 240,"tray_type": "PLA","command": "ams_filament_setting"}}' http://127.0.0.1:8253/sign
 ```
+
+To access the signer from another Docker project, modify that project's `docker-compose` stack to join the external `bambu-signer` network that this project creates:
+```yaml
+services:
+  other-app:
+    networks: [default, bambu-signer]
+
+networks:
+  bambu-signer:
+    external: true
+```
+
+That app can then reach the signer's REST interface at `http://bambu-signer:8253`. 
 
 ## Native Build
 
@@ -31,7 +46,7 @@ make                 # -> ./bambu-signer
 make static          # portable binary (static libstdc++/OpenSSL/zlib)
 ```
 
-## Setup — the networking plugin
+## Setup the networking plugin
 
 Signing is handled by the Bambu Studio networking plugin (`libbambu_networking.so`). Fetch and verify the known-working version into this directory, it needs to be next to the built binary:
 ```bash
@@ -128,7 +143,7 @@ Errors return `{"error": "<reason>"}` with status 400 (bad payload), 503 (signer
 
 ### Docker
 
-The service runs well in a container. Docker Compose builds the image from source, fetches and verifies the plugin, applies the privileges the plugin's anti-debug checks need to run, and forwards the host port into the container:
+The service runs well in a container. Docker Compose builds the image from source, fetches and verifies the plugin, applies the privileges the plugin's anti-debug checks need to run, and publishes the ports on `127.0.0.1` (see [Host access](#host-access)):
 
 ```bash
 docker compose up -d --build
@@ -143,6 +158,29 @@ curl -d '{"print":{"command":"gcode_line","param":"G28\n"}}' http://127.0.0.1:82
 The ports can be changed with the `SIGNER_PORT` and `REST_PORT` environment variables (update the port mappings to match). Set `REST_ENABLED=0` to run only the TCP service. If either process exits, the container stops and the restart policy restarts it. The container healthcheck reports healthy once the signer has warmed up.
 
 (`make docker` is a shortcut for that first `up` command)
+
+#### Host access
+
+By default both ports are published on `127.0.0.1` only, so the service can be used from the host but not from other machines. To listen on all interfaces, set `SIGNER_BIND` in a `.env` file next to `docker-compose.yml` (or in the environment when running `docker compose`):
+```bash
+echo 'SIGNER_BIND=0.0.0.0' > .env
+docker compose up -d
+```
+
+#### Using it from other containers
+
+The service joins a Docker network named `bambu-signer`. Other Compose projects can join that network and reach the service by name, at `http://bambu-signer:8253` (REST) or `bambu-signer:4253` (line protocol), without going through the host:
+```yaml
+services:
+  other-app:
+    networks: [default, bambu-signer]
+
+networks:
+  bambu-signer:
+    external: true
+```
+
+Alternatively you can merge this project's `docker-compose` into the other project as a dependency to fully integrate it.
 
 ## Network containment
 
