@@ -1,0 +1,12 @@
+.git
+.github
+.vscode
+# build artifacts + downloaded/large runtime blobs (rebuilt/fetched in the image)
+bambu-signer
+libbambu_networking.so
+*.so
+src/build/
+src/*_embed.h
+src/bambu_slicer_key_saver
+**/*.bin
+log

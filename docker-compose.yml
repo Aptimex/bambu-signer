@@ -1,0 +1,16 @@
+services:
+  bambu-signer:
+    build: .
+    image: bambu-signer
+    container_name: bambu-signer
+    ports:
+      - "4253:4253"   # TCP line protocol
+      - "8253:8253"   # REST interface (set REST_ENABLED=0 to disable)
+    # The plugin's anti-debug needs ptrace + the seccomp-unotify syscall, which
+    # Docker's default seccomp/apparmor profiles block.
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+    cap_add:
+      - SYS_PTRACE
+    restart: unless-stopped

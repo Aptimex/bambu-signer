@@ -107,8 +107,12 @@ std::string resolve_helper_path_once() {
 
 std::string write_tmp_payload(const std::vector<uint8_t>& payload,
                               const std::string& dev_id) {
-    char tmpl[] = "/tmp/bblnet_print_XXXXXX";
-    int fd = ::mkstemp(tmpl);
+    const char* td = std::getenv("TMPDIR");
+    std::string tdir = (td && *td) ? td : "/tmp";
+    std::string tpath = tdir + "/bblnet_print_XXXXXX";
+    std::vector<char> tmpl(tpath.begin(), tpath.end());
+    tmpl.push_back('\0');
+    int fd = ::mkstemp(tmpl.data());
     if (fd < 0) {
         std::fprintf(stderr,
             "[print-via-cert/diag dev=%s] mkstemp failed: %s\n",
@@ -120,13 +124,13 @@ std::string write_tmp_payload(const std::vector<uint8_t>& payload,
         ssize_t w = ::write(fd, payload.data() + off, payload.size() - off);
         if (w < 0) {
             if (errno == EINTR) continue;
-            ::close(fd); ::unlink(tmpl);
+            ::close(fd); ::unlink(tmpl.data());
             return {};
         }
         off += static_cast<size_t>(w);
     }
     ::close(fd);
-    return std::string(tmpl);
+    return std::string(tmpl.data());
 }
 
 std::string make_client_id() {
@@ -466,6 +470,110 @@ void LanUplink::add_device(LanUplinkConfig cfg) {
                     std::mt19937_64 rng(
                         std::chrono::steady_clock::now()
                             .time_since_epoch().count());
+
+                    // Arbitrary-payload injection: BAMBU_SIGN_PAYLOADS names a
+                    // file with one JSON payload per line (blank lines / lines
+                    // starting with '#' skipped). Each is sent via
+                    // send_message_to_printer so the plugin SIGNS it; the fake
+                    // broker captures the signed wrapper. If a payload has no
+                    // top-level "sequence_id", a monotonic one is injected after
+                    // the first '{' of the inner object. Dev-only (no real
+                    // printer): signed frames are captured, never executed.
+                    // Serve mode: read payloads line-by-line from a FIFO and sign
+                    // each as it arrives (the plugin stays warm, so every payload
+                    // after the first signs immediately). The first payload absorbs
+                    // the device_cert_installed warmup via the rc!=0 retry.
+                    if (const char* fifo = std::getenv("BAMBU_SIGN_FIFO")) {
+                        std::fprintf(stderr, "[lan-uplink] SIGN-FIFO mode dev=%s fifo=%s\n",
+                                     d.c_str(), fifo);
+                        std::fflush(stderr);
+                        long retry_ms = 50;
+                        if (const char* r = std::getenv("BAMBU_SIGN_RETRY_MS")) {
+                            long v = std::atol(r); if (v > 0) retry_ms = v;
+                        }
+                        std::ifstream in(fifo);  // blocks until the writer opens
+                        std::string line;
+                        while (!impl->gcode_cmd_stop.load() && std::getline(in, line)) {
+                            if (line.empty() || line[0] == '#') continue;
+                            std::string payload = line;
+                            if (payload.find("\"sequence_id\"") == std::string::npos) {
+                                size_t b = payload.find('{');
+                                size_t b2 = (b == std::string::npos) ? std::string::npos
+                                                                     : payload.find('{', b + 1);
+                                if (b2 != std::string::npos)
+                                    payload.insert(b2 + 1, "\"sequence_id\":\"" +
+                                                   std::to_string(seq++) + "\",");
+                            }
+                            int rc;
+                            while (!impl->gcode_cmd_stop.load()) {
+                                rc = h->send_message_to_printer(d, payload, 0);
+                                if (rc == 0) break;
+                                for (long s = 0; s < retry_ms &&
+                                     !impl->gcode_cmd_stop.load(); s += 10)
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                            }
+                            std::fprintf(stderr, "[lan-uplink] SIGN-FIFO send rc=%d\n", rc);
+                            std::fflush(stderr);
+                        }
+                        return;
+                    }
+                    if (const char* pf = std::getenv("BAMBU_SIGN_PAYLOADS")) {
+                        std::fprintf(stderr,
+                            "[lan-uplink] SIGN-PAYLOADS mode dev=%s file=%s\n",
+                            d.c_str(), pf);
+                        std::fflush(stderr);
+                        std::vector<std::string> payloads;
+                        { std::ifstream in(pf); std::string line;
+                          while (std::getline(in, line)) {
+                              if (line.empty() || line[0] == '#') continue;
+                              payloads.push_back(line);
+                          } }
+                        std::fprintf(stderr,
+                            "[lan-uplink] SIGN-PAYLOADS loaded %zu payload(s)\n",
+                            payloads.size());
+                        std::fflush(stderr);
+                        bool once = std::getenv("BAMBU_SIGN_ONCE") != nullptr;
+                        // Retry fast: the first few sends race the
+                        // device_cert_installed gate (rc=-2); a short interval
+                        // minimizes latency (vs. the 2s gcode pulse). Overridable
+                        // with BAMBU_SIGN_RETRY_MS. Once a payload signs (rc=0),
+                        // stop resending it — the broker has the signature.
+                        long retry_ms = 50;
+                        if (const char* r = std::getenv("BAMBU_SIGN_RETRY_MS")) {
+                            long v = std::atol(r); if (v > 0) retry_ms = v;
+                        }
+                        std::vector<bool> done(payloads.size(), false);
+                        do {
+                            bool all_done = true;
+                            for (size_t i = 0; i < payloads.size(); i++) {
+                                if (done[i]) continue;
+                                std::string payload = payloads[i];
+                                if (payload.find("\"sequence_id\"") == std::string::npos) {
+                                    size_t b = payload.find('{');
+                                    size_t b2 = (b == std::string::npos) ? std::string::npos
+                                                                         : payload.find('{', b + 1);
+                                    if (b2 != std::string::npos) {
+                                        std::string inj = "\"sequence_id\":\"" +
+                                            std::to_string(seq++) + "\",";
+                                        payload.insert(b2 + 1, inj);
+                                    }
+                                }
+                                int rc = h->send_message_to_printer(d, payload, 0);
+                                std::fprintf(stderr,
+                                    "[lan-uplink] SIGN-PAYLOADS send rc=%d payload[%zu]=%.80s\n",
+                                    rc, payload.size(), payload.c_str());
+                                std::fflush(stderr);
+                                if (rc == 0) done[i] = true;
+                                else all_done = false;
+                            }
+                            if (once || all_done) return;
+                            for (long slept = 0; slept < retry_ms &&
+                                 !impl->gcode_cmd_stop.load(); slept += 10)
+                                std::this_thread::sleep_for(
+                                    std::chrono::milliseconds(10));
+                        } while (!impl->gcode_cmd_stop.load());
+                        return;
+                    }
 
                     const bool diag =
                         std::getenv("BAMBU_NET_GCODE_CMD_DIAG") != nullptr;

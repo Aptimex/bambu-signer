@@ -198,8 +198,6 @@ int main(int argc, char** argv) {
     if (cfg.cert_file.empty()) {
         if (const char* env = std::getenv("BAMBU_NET_CLOUD_CERT_FILE"))
             cfg.cert_file = env;
-        else if (!cfg.cert_dir.empty())
-            cfg.cert_file = "slicer_base64.cer";
     }
 
     std::vector<VirtualPrinter> seeded;

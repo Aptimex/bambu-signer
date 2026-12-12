@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 // Globals defined here, declared extern in daemon.h.
+std::string g_tmp_root;
 std::string g_connect_redirect_so_path;
 std::string g_watchdog_v2_so_path;
 std::string g_allow_ptrace_so_path;
@@ -26,292 +27,17 @@ std::string g_rdtsc_so_path;
 int g_fake_printer_port = 0;
 std::string g_plugin_path_for_home;
 
-static constexpr const char kDefaultPluginVersion[] = "02.07.01.51";
-
-std::string probe_plugin_path() {
-    const char* home = std::getenv("HOME");
-    std::vector<std::string> candidates;
-    if (home && home[0]) {
-        // Version-specific cache location (preferred — survives plugin updates).
-        candidates.push_back(std::string(home) + "/.cache/bambu_slicer_key_saver/plugins/"
-                             + kDefaultPluginVersion + "/libbambu_networking.so");
-        // BambuStudio install locations.
-        candidates.push_back(std::string(home) + "/.config/BambuStudio/plugins/libbambu_networking.so");
-        candidates.push_back(std::string(home) + "/.local/share/BambuStudio/plugins/libbambu_networking.so");
-    }
-    for (auto& p : candidates) {
-        struct stat st{};
-        if (stat(p.c_str(), &st) == 0) return p;
-    }
-    return {};
-}
-
-std::string download_plugin_if_needed() {
-    const char* home = std::getenv("HOME");
-    if (!home || !home[0]) {
-        std::fprintf(stderr, "[plugin-dl] HOME not set, cannot cache plugin\n");
+std::string make_run_tmpdir() {
+    char dir[] = "/tmp/bambu-signer.XXXXXX";
+    if (!mkdtemp(dir)) {
+        std::fprintf(stderr, "mkdtemp(%s): %s\n", dir, strerror(errno));
         return {};
     }
-    std::string cache_dir = std::string(home) + "/.cache/bambu_slicer_key_saver/plugins/"
-                           + kDefaultPluginVersion;
-    std::string cache_so  = cache_dir + "/libbambu_networking.so";
-
-    {
-        struct stat st{};
-        if (stat(cache_so.c_str(), &st) == 0 && st.st_size > 0) {
-            std::fprintf(stderr, "[plugin-dl] using cached plugin: %s\n", cache_so.c_str());
-            return cache_so;
-        }
-    }
-
-    std::fprintf(stderr, "[plugin-dl] no local plugin found — fetching manifest from Bambu CDN...\n");
-
-    char manifest_tmp[64];
-    snprintf(manifest_tmp, sizeof(manifest_tmp), "/tmp/bambu_manifest_%d.json", (int)getpid());
-    {
-        pid_t curl_pid = fork();
-        if (curl_pid == 0) {
-            execlp("curl", "curl", "--silent", "--location", "--max-time", "60",
-                   "-H", "X-BBL-OS-Type: linux",
-                   "-o", manifest_tmp,
-                   "https://api.bambulab.com/v1/iot-service/api/slicer/resource?slicer/plugins/cloud=02.07.01.00",
-                   nullptr);
-            _exit(127);
-        }
-        if (curl_pid < 0) {
-            std::fprintf(stderr, "[plugin-dl] fork failed: %s\n", strerror(errno));
-            unlink(manifest_tmp);
-            return {};
-        }
-        int curl_st = 0;
-        waitpid(curl_pid, &curl_st, 0);
-        if (!WIFEXITED(curl_st) || WEXITSTATUS(curl_st) != 0) {
-            std::fprintf(stderr, "[plugin-dl] manifest fetch failed (curl exit=%d)\n",
-                         WIFEXITED(curl_st) ? WEXITSTATUS(curl_st) : -1);
-            unlink(manifest_tmp);
-            return {};
-        }
-    }
-
-    std::string manifest_url;
-    {
-        FILE* f = fopen(manifest_tmp, "r");
-        if (!f) {
-            std::fprintf(stderr, "[plugin-dl] cannot read manifest tmp file\n");
-            return {};
-        }
-        fseek(f, 0, SEEK_END);
-        long sz = ftell(f);
-        rewind(f);
-        std::string body(sz > 0 ? sz : 0, '\0');
-        if (sz > 0) fread(&body[0], 1, sz, f);
-        fclose(f);
-        unlink(manifest_tmp);
-
-        const char* key = "\"url\":\"";
-        size_t pos = body.find(key);
-        if (pos == std::string::npos) {
-            std::fprintf(stderr, "[plugin-dl] no url field in manifest\n");
-            return {};
-        }
-        size_t start = pos + strlen(key);
-        size_t end   = body.find('"', start);
-        if (end == std::string::npos) {
-            std::fprintf(stderr, "[plugin-dl] malformed url field in manifest\n");
-            return {};
-        }
-        manifest_url = body.substr(start, end - start);
-    }
-
-    if (manifest_url.empty()) {
-        std::fprintf(stderr, "[plugin-dl] empty url in manifest\n");
-        return {};
-    }
-    std::fprintf(stderr, "[plugin-dl] downloading plugin ZIP from: %s\n", manifest_url.c_str());
-
-    char zip_tmp[64];
-    snprintf(zip_tmp, sizeof(zip_tmp), "/tmp/bambu_plugin_%d.zip", (int)getpid());
-    {
-        pid_t curl_pid = fork();
-        if (curl_pid == 0) {
-            execlp("curl", "curl", "--silent", "--location", "--max-time", "120",
-                   "-o", zip_tmp,
-                   manifest_url.c_str(), nullptr);
-            _exit(127);
-        }
-        if (curl_pid < 0) {
-            std::fprintf(stderr, "[plugin-dl] fork failed: %s\n", strerror(errno));
-            return {};
-        }
-        int curl_st = 0;
-        waitpid(curl_pid, &curl_st, 0);
-        if (!WIFEXITED(curl_st) || WEXITSTATUS(curl_st) != 0) {
-            std::fprintf(stderr, "[plugin-dl] ZIP download failed (curl exit=%d)\n",
-                         WIFEXITED(curl_st) ? WEXITSTATUS(curl_st) : -1);
-            unlink(zip_tmp);
-            return {};
-        }
-    }
-
-    {
-        std::string parent1 = std::string(home) + "/.cache";
-        std::string parent2 = std::string(home) + "/.cache/bambu_slicer_key_saver";
-        std::string parent3 = std::string(home) + "/.cache/bambu_slicer_key_saver/plugins";
-        mkdir(parent1.c_str(), 0700);
-        mkdir(parent2.c_str(), 0700);
-        mkdir(parent3.c_str(), 0700);
-        if (mkdir(cache_dir.c_str(), 0700) != 0 && errno != EEXIST) {
-            std::fprintf(stderr, "[plugin-dl] cannot create cache dir: %s\n", cache_dir.c_str());
-            unlink(zip_tmp);
-            return {};
-        }
-    }
-
-    {
-        pid_t unzip_pid = fork();
-        if (unzip_pid == 0) {
-            execlp("unzip", "unzip", "-j", "-o", zip_tmp, "*.so", "-d",
-                   cache_dir.c_str(), nullptr);
-            _exit(127);
-        }
-        if (unzip_pid < 0) {
-            std::fprintf(stderr, "[plugin-dl] fork failed: %s\n", strerror(errno));
-            unlink(zip_tmp);
-            return {};
-        }
-        int unzip_st = 0;
-        waitpid(unzip_pid, &unzip_st, 0);
-        unlink(zip_tmp);
-        if (!WIFEXITED(unzip_st) || WEXITSTATUS(unzip_st) != 0) {
-            std::fprintf(stderr, "[plugin-dl] unzip failed (rc=%d)\n",
-                         WIFEXITED(unzip_st) ? WEXITSTATUS(unzip_st) : -1);
-            return {};
-        }
-    }
-
-    {
-        struct stat st{};
-        if (stat(cache_so.c_str(), &st) != 0 || st.st_size == 0) {
-            std::fprintf(stderr, "[plugin-dl] unpacked .so not found at %s\n", cache_so.c_str());
-            return {};
-        }
-        chmod(cache_so.c_str(), 0600);
-    }
-
-    std::fprintf(stderr, "[plugin-dl] plugin cached: %s\n", cache_so.c_str());
-    return cache_so;
-}
-
-static std::string find_slicer_cert(const std::string& plugin_path) {
-    // Check relative to the binary first. The cert is kept at the same path
-    // BambuStudio ships it at — <repo>/resources/cert/slicer_base64.cer — so
-    // walk a few levels up from the binary dir (the binary builds in src/).
-    {
-        char exe[PATH_MAX];
-        ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-        if (len > 0) {
-            exe[len] = '\0';
-            std::string dir(exe);
-            auto sl = dir.rfind('/');
-            if (sl != std::string::npos) dir = dir.substr(0, sl);
-            for (int up = 0; up < 4; ++up) {
-                std::string candidate = dir + "/resources/cert/slicer_base64.cer";
-                if (access(candidate.c_str(), R_OK) == 0) return candidate;
-                auto p = dir.rfind('/');
-                if (p == std::string::npos) break;
-                dir = dir.substr(0, p);
-            }
-        }
-    }
-
-    // The cert also ships alongside the plugin inside a BambuStudio install:
-    //   <install>/plugins/libbambu_networking.so
-    //   <install>/resources/cert/slicer_base64.cer
-    // Walk up from the plugin directory looking for resources/cert/.
-    std::string dir = plugin_path;
-    auto slash = dir.rfind('/');
-    if (slash != std::string::npos) dir = dir.substr(0, slash);
-
-    for (int up = 0; up < 4; ++up) {
-        std::string candidate = dir + "/resources/cert/slicer_base64.cer";
-        if (access(candidate.c_str(), R_OK) == 0)
-            return candidate;
-        auto p = dir.rfind('/');
-        if (p == std::string::npos) break;
-        dir = dir.substr(0, p);
-    }
-
-    const char* home = std::getenv("HOME");
-    if (home) {
-        std::string h(home);
-        const char* extra[] = {
-            "/.config/BambuStudio/slicer_base64.cer",
-            "/BambuStudio/resources/cert/slicer_base64.cer",
-            "/Applications/BambuStudio.app/Contents/Resources/cert/slicer_base64.cer",
-        };
-        for (const char* e : extra) {
-            std::string fb = h + e;
-            if (access(fb.c_str(), R_OK) == 0) return fb;
-        }
-    }
-
-    const char* system_paths[] = {
-        "/opt/BambuStudio/resources/cert/slicer_base64.cer",
-        "/usr/local/share/BambuStudio/resources/cert/slicer_base64.cer",
-    };
-    for (const char* p : system_paths)
-        if (access(p, R_OK) == 0) return p;
-
-    return {};
-}
-
-static bool copy_file(const std::string& src, const std::string& dst) {
-    int in  = open(src.c_str(), O_RDONLY);
-    if (in < 0) return false;
-    int out = open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (out < 0) { close(in); return false; }
-    char buf[65536];
-    ssize_t n;
-    bool ok = true;
-    while ((n = read(in, buf, sizeof(buf))) > 0) {
-        ssize_t written = 0;
-        while (written < n) {
-            ssize_t w = write(out, buf + written, (size_t)(n - written));
-            if (w < 0) { ok = false; break; }
-            written += w;
-        }
-        if (!ok) break;
-    }
-    close(in);
-    close(out);
-    return ok && n == 0;
-}
-
-std::string write_cert_tmpdir(pid_t pid, const std::string& plugin_path,
-                               const std::string& cert_override) {
-    char dir[128];
-    snprintf(dir, sizeof(dir), "/tmp/bambu_slicer_key_saver_%d", (int)pid);
-    if (mkdir(dir, 0700) < 0 && errno != EEXIST) {
-        std::fprintf(stderr, "mkdir(%s): %s\n", dir, strerror(errno));
-        return {};
-    }
-
-    std::string src = cert_override.empty() ? find_slicer_cert(plugin_path) : cert_override;
-    if (src.empty()) {
-        std::fprintf(stderr,
-            "bambu_slicer_key_saver: cannot locate slicer_base64.cer\n"
-            "  Searched relative to plugin path and standard BambuStudio locations.\n"
-            "  Specify it explicitly with --cert /path/to/slicer_base64.cer\n"
-            "  (found inside any BambuStudio installation at resources/cert/)\n");
-        return {};
-    }
-
-    char cert_path[256];
-    snprintf(cert_path, sizeof(cert_path), "%s/slicer_base64.cer", dir);
-    if (!copy_file(src, cert_path)) {
-        std::fprintf(stderr, "copy_file(%s -> %s) failed\n", src.c_str(), cert_path);
-        return {};
-    }
+    // Record the run's temp root so everything else (H2S home, broker shims)
+    // nests under it and the whole tree can be deleted on exit. No cloud cert
+    // file is written here: the plugin signs fine without one (it is pointed at
+    // a placeholder path that never exists — see launch_daemon).
+    g_tmp_root = dir;
     return std::string(dir);
 }
 
@@ -340,7 +66,9 @@ std::string setup_h2s_home(const std::string& dev_id) {
         ? std::string(home_env) + "/.config/BambuStudio"
         : std::string("/root/.config/BambuStudio");
     const char* base_src = bsl_config.c_str();
-    std::string h2s_home = "/tmp/net-mp/home-H2S";
+    // Nest under the run's temp root so it's cleaned up with everything else.
+    std::string h2s_home = (!g_tmp_root.empty() ? g_tmp_root : std::string("/tmp/net-mp"))
+                           + "/home-H2S";
     std::string cfg = h2s_home + "/.config/BambuStudio";
 
     struct stat st{};
@@ -543,8 +271,14 @@ pid_t launch_daemon(const std::string& daemon_exe,
 
     setenv("HOME", h2s_home.c_str(), 1);
     setenv("DISPLAY",    ":100", 1);
-    setenv("XAUTHORITY", "/tmp/xvfb-net.auth", 1);
     setenv("LC_ALL",     "C", 1);
+    // Keep the daemon's scratch under the run's temp root so it's cleaned too.
+    if (!g_tmp_root.empty()) {
+        setenv("TMPDIR",     g_tmp_root.c_str(), 1);
+        setenv("XAUTHORITY", (g_tmp_root + "/xvfb-net.auth").c_str(), 1);
+    } else {
+        setenv("XAUTHORITY", "/tmp/xvfb-net.auth", 1);
+    }
 
     {
         std::string plugin_dir = plugin_path;
@@ -602,13 +336,18 @@ pid_t launch_daemon(const std::string& daemon_exe,
     }
 #endif
     {
-        char logpath[256];
-        snprintf(logpath, sizeof(logpath), "/tmp/wd_v2_daemon.log");
-        setenv("WD_V2_LOG", logpath, 1);
+        std::string logpath = (!g_tmp_root.empty() ? g_tmp_root : std::string("/tmp"))
+                              + "/wd_v2_daemon.log";
+        setenv("WD_V2_LOG", logpath.c_str(), 1);
     }
 
-    setenv("BAMBU_NET_CLOUD_CERT_DIR",  cert_dir.c_str(),       1);
-    setenv("BAMBU_NET_CLOUD_CERT_FILE", "slicer_base64.cer",    1);
+    // The plugin requires set_cert_file() to be *called* during init for signing
+    // to work, but the cloud cert file it names never has to exist (verified:
+    // identical signatures whether or not the file is present). So we point it at
+    // a placeholder path under the temp dir that is intentionally never created —
+    // no real cloud cert is shipped or used.
+    setenv("BAMBU_NET_CLOUD_CERT_DIR",  cert_dir.c_str(),         1);
+    setenv("BAMBU_NET_CLOUD_CERT_FILE", "unused-cloud-cert.pem",  1);
     setenv("BAMBU_NET_RESIGN_MS", "3000", 1);
     setenv("BAMBU_NET_GCODE_CMD_MS", "2000", 1);
     setenv("BAMBU_NET_TARGET_DEV", dev_id.c_str(), 1);
@@ -637,8 +376,11 @@ pid_t launch_daemon(const std::string& daemon_exe,
         "--lan-ip",           lan_ip.c_str(),
         "--model",            "H2S",
         "--mqtt-port-base",   "8884",
+        // Placeholder cloud-cert path: the call is required, the file is not
+        // (see the setenv note above). Kept wired so real cloud certs can still
+        // be tested, but by default nothing real is used.
         "--cloud-cert-dir",   cert_dir.c_str(),
-        "--cloud-cert-file",  "slicer_base64.cer",
+        "--cloud-cert-file",  "unused-cloud-cert.pem",
         "--no-ssdp",
         "--no-ftps",
         "--no-rtsp",

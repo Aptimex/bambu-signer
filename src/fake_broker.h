@@ -31,6 +31,12 @@ struct FakePrinterBroker {
     SSL_CTX*     ctx     = nullptr;
     int          srv_fd  = -1;
     std::string  printer_cert_pem;
+    // Signer mode: first captured signed publish (preimage = exact signed bytes,
+    // sig = base64 RSA signature from header.sign_string).
+    bool         got_signed = false;
+    std::string  signed_preimage;   // exact signed bytes: {"print":...}
+    std::string  signed_sig;        // base64 RSA signature
+    std::string  signed_fullmsg;    // full on-wire frame: {"header":...,"print":...}
 
     bool start(const std::string& target_dev_id);
     void stop();
@@ -46,7 +52,14 @@ private:
     static uint8_t read_packet(SSL* ssl, std::vector<uint8_t>& body);
     bool mqtt_publish(SSL* ssl, const std::string& topic, const std::string& payload);
     void handle_client(SSL* ssl);
+    void mitm_bridge(SSL* client_ssl, const std::string& upstream);
     void accept_loop();
 };
 
 bool fake_broker_wait_cert(FakePrinterBroker& b, int timeout_ms);
+// Block until the broker captures a signed publish (or timeout). On success the
+// preimage/signature are in b.signed_preimage / b.signed_sig.
+bool fake_broker_wait_signed(FakePrinterBroker& b, int timeout_ms);
+// Clear the captured-signature latch so the next signed publish is captured
+// (serve mode: one request at a time).
+void fake_broker_reset_signed(FakePrinterBroker& b);

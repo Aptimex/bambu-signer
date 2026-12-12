@@ -17,6 +17,34 @@ extern char** environ;
 static void bootstrap_if_needed(int argc, char** argv) {
     if (getenv("_SELF_PRELOADED")) return;
 
+    // Client / help modes never load the plugin, so skip the whole watchdog
+    // self-re-exec + shim preload (pure overhead that made --connect slower than
+    // a raw socket client). Leave stderr alone so the client/help output shows.
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--connect") == 0 ||
+            strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0)
+            return;
+
+    // Suppress ALL diagnostics by default — including the preloaded shim's own
+    // startup line, which prints before main() can redirect anything. Done here,
+    // before the re-exec, so the child inherits a silent stderr. --debug keeps
+    // diagnostics. The real stderr is saved and its fd passed via SIGNER_ERRFD so
+    // main() can still emit user-facing fatal errors.
+    bool debug = false;
+    for (int i = 1; i < argc; i++)
+        if (strcmp(argv[i], "--debug") == 0 || strcmp(argv[i], "--help") == 0 ||
+            strcmp(argv[i], "-h") == 0)
+            debug = true;  // keep stderr for --debug and --help
+    if (!debug) {
+        int saved = dup(2);
+        if (saved >= 0) {
+            char buf[16]; snprintf(buf, sizeof buf, "%d", saved);
+            setenv("SIGNER_ERRFD", buf, 1);
+        }
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) { dup2(dn, 2); close(dn); }
+    }
+
     int fd = memfd_create("bambu_wd", 0);
     if (fd < 0) { perror("memfd_create"); _exit(1); }
 
@@ -40,6 +68,7 @@ static void bootstrap_if_needed(int argc, char** argv) {
 
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <ftw.h>
 #include <dlfcn.h>
 #include <netinet/in.h>
 #include <sys/prctl.h>
@@ -137,42 +166,106 @@ static void ensure_parent_dir(const std::string& file_path) {
     mkdir(dir.c_str(), 0700);
 }
 
+// ======================================================================
+//  WRAPPER SIGNER CONFIG  —  edit here if needed
+// ----------------------------------------------------------------------
+//  Standalone offline MQTT signer: drives the real networking plugin against
+//  an in-process fake printer (no network, no real printer) to produce a valid
+//  RSA signature over a {"print":{...}} payload.
+//
+//  Every identity value below is a MADE-UP placeholder, not tied to any real
+//  printer: the fake printer accepts any credentials, and the device-cert step
+//  echoes the plugin's own app certificate back, so no real serial or device
+//  certificate is ever used.
+// ======================================================================
+namespace cfg {
+    // Made-up printer serial (any plausible ~15-char Bambu-style serial works).
+    static const char* kDevSerial  = "00M00A000000000";
+    // Made-up LAN access code (the fake printer accepts anything).
+    static const char* kAccessCode = "00000000";
+    // The plugin is looked up next to this executable, by this name. (No cloud
+    // cert is used: the plugin signs without one.)
+    static const char* kPluginName = "libbambu_networking.so";
+    // Seconds to wait for a signature before giving up.
+    static const int   kTimeoutSec = 60;
+    // Default TCP port for --serve-tcp (the resident signing service).
+    static const int   kServePort  = 4253;
+}
+
+// Directory containing this executable (for locating the plugin / cert next to it).
+static std::string exe_dir() {
+    char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return ".";
+    buf[n] = 0;
+    std::string p(buf);
+    size_t s = p.rfind('/');
+    return (s == std::string::npos) ? std::string(".") : p.substr(0, s);
+}
+
 struct Args {
     std::string plugin_path;
-    std::string cert_path;
     std::string envelopes_path;
     std::string modulus_n_hex;
     std::string dev_id;
     std::string access_code;
+    std::string access_code_opt;
+    std::string sign_payload;   // positional: a single {"print":{...}} JSON to sign
     std::string out_path;   // empty => default to the BambuStudio config dir
     bool verbose              = false;
+    bool debug                = false;   // --debug: keep diagnostics on stderr
+    bool serve                = false;   // --serve: stream payloads from stdin
+    int  serve_tcp_port       = -1;      // --serve-tcp [port]: resident TCP service
+    std::string connect_to;              // --connect [host:port]: thin client mode
     int timeout_s             = 60;
     bool  no_envelopes        = false;
 };
 
 static void usage_simple(const char* prog) {
     std::fprintf(stderr,
-        "usage: %s [options]\n"
+        "Offline Bambu MQTT signer. Signs a top-level \"print\" JSON payload with\n"
+        "no printer and no network (the plugin only talks to an in-process fake\n"
+        "printer, and is blocked from all non-loopback network by default).\n"
         "\n"
-        "Optional:\n"
-        "  --plugin PATH       libbambu_networking.so path (probes defaults)\n"
-        "  --dev-id ID         Device ID (required; e.g. a printer serial number)\n"
-        "  --out PATH          Output path for the PKCS#1 RSA private key PEM\n"
-        "                      (default: <BambuStudio config dir>/slicer_key.pem)\n"
-        "  --timeout N         Seconds before giving up (default: 120)\n"
-        "  --envelopes PATH    envelopes.json for validation (optional)\n"
-        "  --verbose           Log every HW BP trap\n"
-        "  --help              Show this message\n"
+        "Output: three stdout lines (all diagnostics go to stderr):\n"
+        "  NORMALIZED: <re-serialized signed payload = the exact signed bytes>\n"
+        "  SIGNATURE:  <base64 RSA-SHA256 signature>\n"
+        "  SIGNED:     <full JSON frame sent to the printer, signature embedded>\n"
+        "\n"
+        "Modes:\n"
+        "  %s '<json>'                        one-shot (~3s: plugin inits each run)\n"
+        "  %s --serve                         sign one payload per stdin line (warm)\n"
+        "  %s --serve-tcp [port]              resident service, default port %d;\n"
+        "                                     warms once, then ~0.3s per signature\n"
+        "  %s --connect [host:port] '<json>'  thin client to a --serve-tcp service\n"
+        "\n"
+        "TCP protocol (any external program): send one JSON payload + '\\n'; read\n"
+        "back the three lines above (or an 'ERROR: ...' line), then a line 'DONE'.\n"
+        "\n"
+        "The plugin is loaded from next to the binary (override: --plugin PATH).\n"
+        "Identity values are made-up placeholders (cfg block, main.cpp).\n"
+        "Other options: --dev-id ID, --timeout N (default %d), --debug, --verbose.\n"
         "\n"
         "Example:\n"
-        "  %s\n"
-        "  %s --out slicer_key.pem\n",
-        prog, prog, prog);
+        "  %s '{\"print\":{\"command\":\"gcode_line\",\"param\":\"M105\\n\"}}'\n",
+        prog, prog, prog, cfg::kServePort, prog, cfg::kTimeoutSec, prog);
 }
 
 // Global daemon PID for signal handler cleanup.
 static int g_cleanup_pipe[2] = {-1, -1};
 static pid_t g_daemon_pid_atomic = 0;
+
+// Recursively delete the run's temp root (g_tmp_root). Best-effort: used from
+// normal exit (atexit), the signal handler, and before every _exit() path, so
+// nothing is left behind in /tmp.
+static int rm_tree_cb(const char* p, const struct stat*, int, struct FTW*) {
+    remove(p);   // unlink files / rmdir now-empty dirs (FTW_DEPTH = children first)
+    return 0;
+}
+static void cleanup_tmp_root() {
+    if (!g_tmp_root.empty())
+        nftw(g_tmp_root.c_str(), rm_tree_cb, 16, FTW_DEPTH | FTW_PHYS);
+}
 
 static void cleanup_signal_handler(int /*sig*/) {
     pid_t dpid = g_daemon_pid_atomic;
@@ -180,6 +273,7 @@ static void cleanup_signal_handler(int /*sig*/) {
         kill(dpid, SIGKILL);
         kill(-dpid, SIGKILL);
     }
+    cleanup_tmp_root();
     _exit(1);
 }
 
@@ -225,7 +319,6 @@ int main(int argc, char** argv) {
             return true;
         };
         if      (s == "--plugin")      { if (!need(args.plugin_path)) return 2; }
-        else if (s == "--cert")        { if (!need(args.cert_path)) return 2; }
         else if (s == "--out")         { if (!need(args.out_path)) return 2; }
         else if (s == "--envelopes")   {
             if (!need(args.envelopes_path)) return 2;
@@ -236,16 +329,49 @@ int main(int argc, char** argv) {
             args.timeout_s = std::atoi(t.c_str());
         }
         else if (s == "--dev-id")      { if (!need(args.dev_id)) return 2; }
+        else if (s == "--access-code") { if (!need(args.access_code_opt)) return 2; }
         else if (s == "--verbose")     { args.verbose = true; }
+        else if (s == "--debug")       { args.debug = true; }
+        else if (s == "--serve")       { args.serve = true; }
+        else if (s == "--connect")     {
+            args.connect_to = "127.0.0.1:" + std::to_string(cfg::kServePort);
+            // Optionally consume a following host:port — but NOT the JSON payload
+            // (which also contains ':'). Require no '{' and a numeric port.
+            if (i + 1 < argc) {
+                std::string nx = argv[i + 1];
+                size_t cc = nx.rfind(':');
+                bool is_hp = nx[0] != '-' && nx.find('{') == std::string::npos &&
+                             cc != std::string::npos && cc + 1 < nx.size();
+                for (size_t q = cc + 1; is_hp && q < nx.size(); q++)
+                    if (nx[q] < '0' || nx[q] > '9') is_hp = false;
+                if (is_hp) args.connect_to = argv[++i];
+            }
+        }
+        else if (s == "--serve-tcp")   {
+            args.serve_tcp_port = cfg::kServePort;
+            // Optional following numeric arg overrides the port.
+            if (i + 1 < argc) {
+                const char* n = argv[i + 1];
+                bool num = *n != 0;
+                for (const char* q = n; *q; q++) if (*q < '0' || *q > '9') num = false;
+                if (num) { args.serve_tcp_port = std::atoi(n); i++; }
+            }
+        }
         else if (s == "--help" || s == "-h") { show_help = true; }
+        else if (!s.empty() && s[0] != '-' && args.sign_payload.empty()) {
+            // First positional argument: the JSON payload to sign.
+            args.sign_payload = s;
+        }
         else {
             std::fprintf(stderr, "unknown argument: %s\n", s.c_str());
             show_help = true;
         }
     }
 
-    // Synthetic identifiers — no real printer required.
-    args.access_code = "offline";
+    // Made-up identity (no real printer involved). --access-code only matters in
+    // dev MITM mode; by default the fake printer accepts the placeholder code.
+    args.access_code = !args.access_code_opt.empty() ? args.access_code_opt
+                                                     : cfg::kAccessCode;
     std::string lan_ip = "127.0.0.1";
 
     if (show_help) {
@@ -253,16 +379,79 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // Auto-detect device ID from BambuStudio.conf if not provided (shared helper).
-    if (args.dev_id.empty()) {
-        args.dev_id = bbl_config::detect_last_machine();
-        if (!args.dev_id.empty())
-            LOG_I("auto-detected dev_id from BambuStudio.conf: %s", args.dev_id.c_str());
+    // Diagnostics were redirected to /dev/null in the Phase-0 bootstrap (unless
+    // --debug/--help). The saved real-stderr fd is in SIGNER_ERRFD; use it for
+    // user-facing errors so they are visible even in the quiet default mode.
+    int err_fd = 2;
+    if (const char* e = getenv("SIGNER_ERRFD")) err_fd = atoi(e);
+
+    // ---- Thin client: talk to a running --serve-tcp service, no plugin here ----
+    // Sends the payload (positional arg, or each stdin line) to host:port and
+    // prints the service's response. This is the fast path (~0.3s/sign) once a
+    // service is warm. External programs can speak the same trivial line protocol
+    // directly instead of using this client.
+    if (!args.connect_to.empty()) {
+        std::string host = args.connect_to; int port = cfg::kServePort;
+        size_t c = host.find(':');
+        if (c != std::string::npos) { port = std::atoi(host.c_str() + c + 1); host = host.substr(0, c); }
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in sa{}; sa.sin_family = AF_INET; sa.sin_port = htons((uint16_t)port);
+        if (inet_pton(AF_INET, host.c_str(), &sa.sin_addr) != 1 ||
+            connect(fd, (sockaddr*)&sa, sizeof sa) != 0) {
+            dprintf(err_fd, "error: cannot connect to signer service at %s:%d\n",
+                    host.c_str(), port);
+            return 7;
+        }
+        FILE* nin = fdopen(fd, "r");
+        FILE* nout = fdopen(dup(fd), "w");
+        auto one = [&](const std::string& payload) {
+            fprintf(nout, "%s\n", payload.c_str()); fflush(nout);
+            char* lp = nullptr; size_t cap = 0; ssize_t ln;
+            while ((ln = getline(&lp, &cap, nin)) > 0) {
+                // A line "DONE" terminates the response (see the TCP protocol
+                // in the README). Don't print the terminator itself.
+                if (!strncmp(lp, "DONE", 4) && (ln == 4 || lp[4] == '\n')) break;
+                fwrite(lp, 1, ln, stdout);
+            }
+            free(lp); fflush(stdout);
+        };
+        if (!args.sign_payload.empty()) {
+            one(args.sign_payload);
+        } else {
+            std::string line;
+            while (std::getline(std::cin, line)) {
+                if (line.empty() || line[0] == '#') continue;
+                one(line);
+            }
+        }
+        fclose(nin); fclose(nout);
+        return 0;
     }
-    if (args.dev_id.empty()) {
-        std::fprintf(stderr, "error: --dev-id is required (see --help)\n");
+
+    // A single JSON payload is required, except in --serve / --serve-tcp.
+    if (args.sign_payload.empty() && !args.serve && args.serve_tcp_port < 0) {
+        dprintf(err_fd,
+            "error: no JSON payload given (use --help).\n"
+            "  %s '{\"print\":{\"command\":\"gcode_line\",\"param\":\"M105\\n\"}}'\n",
+            argv[0]);
         return 2;
     }
+
+    // The plugin only ever signs a frame with a top-level "print" object. Reject
+    // obviously-invalid input up front with a clear message — otherwise a bad
+    // payload is simply never signed and the caller waits out the full timeout.
+    auto has_print = [](const std::string& p) {
+        return p.find("\"print\"") != std::string::npos;
+    };
+    if (!args.sign_payload.empty() && !has_print(args.sign_payload)) {
+        dprintf(err_fd,
+            "error: payload has no top-level \"print\" object; nothing to sign\n");
+        return 2;
+    }
+
+    // Device serial: made-up placeholder from the config block unless overridden.
+    if (args.dev_id.empty())
+        args.dev_id = cfg::kDevSerial;
 
     g_verbose = args.verbose;
 
@@ -270,18 +459,19 @@ int main(int argc, char** argv) {
     if (args.out_path.empty())
         args.out_path = bambustudio_config_dir() + "/slicer_key.pem";
 
-    // Probe plugin path.
+    // Plugin: it must sit next to this executable (or be given with --plugin).
+    // Use `make plugin` to fetch + hash-check it; the signer never downloads.
     if (args.plugin_path.empty()) {
-        args.plugin_path = probe_plugin_path();
-        if (args.plugin_path.empty()) {
-            args.plugin_path = download_plugin_if_needed();
-        }
-        if (args.plugin_path.empty()) {
-            LOG_E("--plugin: no local plugin found and auto-download failed. "
-                  "Install BambuStudio or run with --plugin.");
+        std::string local = exe_dir() + "/" + cfg::kPluginName;
+        if (access(local.c_str(), R_OK) == 0) {
+            args.plugin_path = local;
+        } else {
+            dprintf(err_fd, "signer: plugin not found next to the binary (%s);\n"
+                    "  place %s beside this executable (run 'make plugin'), "
+                    "or pass --plugin PATH\n", local.c_str(), cfg::kPluginName);
             return 2;
         }
-        LOG_I("plugin (auto): %s", args.plugin_path.c_str());
+        LOG_I("plugin: %s", args.plugin_path.c_str());
     }
     g_plugin_path_for_home = args.plugin_path;
 
@@ -306,12 +496,43 @@ int main(int argc, char** argv) {
     }
 
     // ---- Locate slicer cert and copy to tmpdir ----
-    std::string cert_dir = write_cert_tmpdir(getpid(), args.plugin_path, args.cert_path);
+    std::string cert_dir = make_run_tmpdir();
     if (cert_dir.empty()) {
-        LOG_E("failed to locate slicer cert — see above for details");
+        LOG_E("failed to create temp working directory");
         return 3;
     }
+    // The run's temp root (g_tmp_root, = cert_dir) now exists; remove it on any
+    // normal exit. _exit() paths and the signal handler call cleanup_tmp_root()
+    // explicitly (atexit does not run on _exit).
+    atexit(cleanup_tmp_root);
     LOG_I("cert dir  : %s", cert_dir.c_str());
+
+    // ---- Serve mode: create a FIFO the daemon reads payloads from ----
+    std::string serve_fifo;
+    if (args.serve || args.serve_tcp_port >= 0) {
+        serve_fifo = cert_dir + "/sign.fifo";
+        unlink(serve_fifo.c_str());
+        if (mkfifo(serve_fifo.c_str(), 0600) != 0) {
+            dprintf(err_fd, "signer: cannot create FIFO %s\n", serve_fifo.c_str());
+            return 3;
+        }
+        setenv("BAMBU_SIGN_FIFO", serve_fifo.c_str(), 1);
+    }
+
+    // ---- Signer mode: stage the payload for the daemon's injection thread ----
+    if (!args.sign_payload.empty()) {
+        std::string pf = cert_dir + "/sign_payload.jsonl";
+        FILE* f = fopen(pf.c_str(), "wb");
+        if (!f) { LOG_E("cannot write sign payload file %s", pf.c_str()); return 3; }
+        fwrite(args.sign_payload.data(), 1, args.sign_payload.size(), f);
+        fputc('\n', f);
+        fclose(f);
+        setenv("BAMBU_SIGN_PAYLOADS", pf.c_str(), 1);
+        // NOT once: the first send races the device_cert_installed gate (rc=-2);
+        // the daemon retries (fresh sequence_id each time) until one gets signed,
+        // then the broker captures it and the host exits.
+        LOG_I("signer mode: payload staged (%zu bytes)", args.sign_payload.size());
+    }
 
     bn::BigInt N;
     if (!args.modulus_n_hex.empty()) {
@@ -337,6 +558,11 @@ int main(int argc, char** argv) {
         LOG_I("envelopes: none (validation skipped)");
     }
 
+    // Containment: block the plugin from reaching anything but loopback (the
+    // fake printer). The plugin otherwise attempts one cloud HTTPS connection.
+    // Default on; set BAMBU_BLOCK_EXTERNAL=0 to allow (dev/MITM only).
+    setenv("BAMBU_BLOCK_EXTERNAL", "1", 0);
+
     // ---- Start fake printer broker ----
     LOG_I("starting fake TLS MQTT broker on 127.0.0.1:8883");
     FakePrinterBroker fake_broker;
@@ -349,6 +575,27 @@ int main(int argc, char** argv) {
     g_allow_ptrace_so_path     = fake_broker.allow_ptrace_so_path;
     g_rdtsc_so_path            = fake_broker.rdtsc_so_path;
     g_fake_printer_port = fake_broker.port;
+
+    // ---- Seed the pinned device cert (02.09 LAN TLS) ----
+    // The 02.09 plugin, on connect_printer(ssl=1), opens <cert_dir>/printer.cer
+    // as the trust anchor it verifies the printer's TLS cert against, and aborts
+    // the connection *before* the TLS ClientHello if the file is missing. The
+    // broker presents a self-signed leaf, so pinning printer.cer to that same
+    // cert makes verification self-consistent. (Observed: w/o this the plugin
+    // connects TCP then immediately FINs; openat shows it reading printer.cer.)
+    if (!fake_broker.printer_cert_pem.empty()) {
+        std::string pc = cert_dir + "/printer.cer";
+        FILE* pcf = fopen(pc.c_str(), "wb");
+        if (pcf) {
+            fwrite(fake_broker.printer_cert_pem.data(), 1,
+                   fake_broker.printer_cert_pem.size(), pcf);
+            fclose(pcf);
+            LOG_I("seeded pinned device cert: %s (%zu bytes)",
+                  pc.c_str(), fake_broker.printer_cert_pem.size());
+        } else {
+            LOG_W("could not write printer.cer to %s", pc.c_str());
+        }
+    }
 
     // ---- Write daemon binary to memfd ----
     std::string daemon_exe = write_daemon_memfd();
@@ -463,6 +710,161 @@ int main(int argc, char** argv) {
         return 5;
     }
     LOG_I("libbambu mapped in PID %d", (int)target_pid);
+
+    // ---- Serve-TCP: resident warm signing service ----
+    // Warms the plugin once, then answers TCP clients: send one JSON payload
+    // per line, get back the three NORMALIZED/SIGNATURE/SIGNED lines followed by
+    // a blank line. Requests are serialized (one signature at a time). Designed
+    // for Docker: run as the container entrypoint and publish the port.
+    if (args.serve_tcp_port >= 0) {
+        FILE* ff = fopen(serve_fifo.c_str(), "w");
+        if (!ff) { dprintf(err_fd, "signer: cannot open FIFO\n");
+                   kill(daemon_pid, SIGKILL); kill(-daemon_pid, SIGKILL);
+                   cleanup_tmp_root(); _exit(6); }
+        setvbuf(ff, nullptr, _IONBF, 0);
+
+        // Pre-warm: sign one throwaway payload so the first real client is fast.
+        auto sign_one = [&](const std::string& payload, std::string& n,
+                            std::string& s, std::string& f, int wait_ms) -> bool {
+            fake_broker_reset_signed(fake_broker);
+            fprintf(ff, "%s\n", payload.c_str()); fflush(ff);
+            if (!fake_broker_wait_signed(fake_broker, wait_ms)) return false;
+            n = fake_broker.signed_preimage; s = fake_broker.signed_sig;
+            f = fake_broker.signed_fullmsg; return true;
+        };
+        { std::string n, s, f;
+          int w = (args.timeout_s > 0 ? args.timeout_s : 60) * 1000;
+          bool ok = sign_one("{\"print\":{\"command\":\"gcode_line\",\"param\":\"M400\\n\"}}",
+                             n, s, f, w);
+          LOG_I("serve-tcp: warmup %s", ok ? "ok" : "FAILED"); }
+
+        int lsock = socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1; setsockopt(lsock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        struct sockaddr_in sa{}; sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_ANY);
+        sa.sin_port = htons((uint16_t)args.serve_tcp_port);
+        if (bind(lsock, (sockaddr*)&sa, sizeof sa) != 0 || listen(lsock, 16) != 0) {
+            dprintf(err_fd, "signer: cannot bind/listen on port %d\n", args.serve_tcp_port);
+            kill(daemon_pid, SIGKILL); kill(-daemon_pid, SIGKILL);
+            cleanup_tmp_root(); _exit(6);
+        }
+        dprintf(err_fd, "bambu-signer: listening on 0.0.0.0:%d (ready)\n", args.serve_tcp_port);
+        LOG_I("serve-tcp: listening on port %d", args.serve_tcp_port);
+
+        signal(SIGPIPE, SIG_IGN);
+        for (;;) {
+            int c = accept(lsock, nullptr, nullptr);
+            if (c < 0) continue;
+            FILE* in  = fdopen(c, "r");
+            FILE* out = fdopen(dup(c), "w");
+            if (!in || !out) { if (in) fclose(in); if (out) fclose(out); close(c); continue; }
+            char* linep = nullptr; size_t cap = 0; ssize_t ln;
+            while ((ln = getline(&linep, &cap, in)) > 0) {
+                // strip trailing CR/LF
+                while (ln > 0 && (linep[ln-1] == '\n' || linep[ln-1] == '\r')) linep[--ln] = 0;
+                if (ln == 0 || linep[0] == '#') continue;
+                // Every response — success or error — ends with a line "DONE",
+                // so clients read until the terminator instead of counting lines.
+                std::string n, s, f;
+                if (!has_print(linep)) {
+                    fprintf(out, "ERROR: payload has no \"print\" object\nDONE\n");
+                } else if (sign_one(linep, n, s, f, 15000)) {
+                    fprintf(out, "NORMALIZED: %s\nSIGNATURE: %s\nSIGNED: %s\nDONE\n",
+                            n.c_str(), s.c_str(), f.c_str());
+                } else {
+                    fprintf(out, "ERROR: signing timed out\nDONE\n");
+                }
+                fflush(out);
+            }
+            free(linep);
+            fclose(in); fclose(out);
+        }
+    }
+
+    // ---- Serve mode: one-time warmup, then sign a stream of stdin payloads ----
+    if (args.serve) {
+        // Open the FIFO for writing (unblocks the daemon's reader).
+        FILE* ff = fopen(serve_fifo.c_str(), "w");
+        if (!ff) { dprintf(err_fd, "signer: cannot open FIFO for writing\n");
+                   kill(daemon_pid, SIGKILL); kill(-daemon_pid, SIGKILL);
+                   cleanup_tmp_root(); _exit(6); }
+        setvbuf(ff, nullptr, _IONBF, 0);  // unbuffered: deliver each line at once
+        int first_ms = (args.timeout_s > 0 ? args.timeout_s : 60) * 1000;
+        std::string line;
+        bool any = false;
+        while (std::getline(std::cin, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            // Each response ends with a line "DONE" (matches the TCP protocol).
+            if (!has_print(line)) {
+                fputs("ERROR: payload has no \"print\" object\nDONE\n", stdout);
+                fflush(stdout);
+                continue;
+            }
+            fake_broker_reset_signed(fake_broker);
+            fprintf(ff, "%s\n", line.c_str());
+            fflush(ff);
+            // First signature absorbs the warmup; later ones are quick.
+            int wait_ms = any ? 15000 : first_ms;
+            if (!fake_broker_wait_signed(fake_broker, wait_ms)) {
+                fputs("ERROR: signing timed out\nDONE\n", stdout);
+                fflush(stdout);
+                continue;
+            }
+            any = true;
+            fputs("NORMALIZED: ", stdout);
+            fwrite(fake_broker.signed_preimage.data(), 1, fake_broker.signed_preimage.size(), stdout);
+            fputc('\n', stdout);
+            fputs("SIGNATURE: ", stdout);
+            fwrite(fake_broker.signed_sig.data(), 1, fake_broker.signed_sig.size(), stdout);
+            fputc('\n', stdout);
+            fputs("SIGNED: ", stdout);
+            fwrite(fake_broker.signed_fullmsg.data(), 1, fake_broker.signed_fullmsg.size(), stdout);
+            fputc('\n', stdout);
+            fputs("DONE\n", stdout);
+            fflush(stdout);
+        }
+        fclose(ff);
+        kill(daemon_pid, SIGKILL);
+        kill(-daemon_pid, SIGKILL);
+        cleanup_tmp_root();
+        _exit(0);
+    }
+
+    // ---- Signer mode: wait for the plugin to sign, print result, exit ----
+    if (!args.sign_payload.empty()) {
+        int wait_ms = (args.timeout_s > 0 ? args.timeout_s : 60) * 1000;
+        LOG_I("signer mode: waiting up to %ds for a signed publish...", wait_ms / 1000);
+        bool ok = fake_broker_wait_signed(fake_broker, wait_ms);
+        if (ok) {
+            // NORMALIZED: the re-serialized signed payload (the exact signed bytes).
+            // SIGNATURE:  its base64 RSA signature.
+            // SIGNED:     the full JSON frame as sent to the printer (header+print,
+            //             with the signature embedded in header.sign_string).
+            fputs("NORMALIZED: ", stdout);
+            fwrite(fake_broker.signed_preimage.data(), 1,
+                   fake_broker.signed_preimage.size(), stdout);
+            fputc('\n', stdout);
+            fputs("SIGNATURE: ", stdout);
+            fwrite(fake_broker.signed_sig.data(), 1,
+                   fake_broker.signed_sig.size(), stdout);
+            fputc('\n', stdout);
+            fputs("SIGNED: ", stdout);
+            fwrite(fake_broker.signed_fullmsg.data(), 1,
+                   fake_broker.signed_fullmsg.size(), stdout);
+            fputc('\n', stdout);
+            fflush(stdout);
+        } else {
+            dprintf(err_fd, "signer: timed out waiting for a signature (try --debug)\n");
+        }
+        // Kill the daemon/plugin and exit hard: a blocking broker thread would
+        // otherwise hang a normal return. The result is already on stdout.
+        kill(daemon_pid, SIGKILL);
+        kill(-daemon_pid, SIGKILL);
+        fflush(stdout);
+        fflush(stderr);
+        cleanup_tmp_root();
+        _exit(ok ? 0 : 6);
+    }
 
     // ---- VMP warm-up ----
     {
@@ -657,17 +1059,8 @@ int main(int argc, char** argv) {
     LOG_I("%s written", args.out_path.c_str());
     LOG_I("wall time: %.2f s", now_s() - g_t0);
 
-    // Cleanup.
-    {
-        char cert_path[300];
-        snprintf(cert_path, sizeof(cert_path), "%s/slicer_base64.cer", cert_dir.c_str());
-        unlink(cert_path);
-        char dlog_path[300];
-        snprintf(dlog_path, sizeof(dlog_path), "%s/daemon.log", cert_dir.c_str());
-        unlink(dlog_path);
-        rmdir(cert_dir.c_str());
-    }
-
+    // Temp-root removal happens in cleanup_tmp_root() via atexit (registered
+    // once the root exists), so it runs on this return path too.
     (void)g_cleanup_pipe;  // suppress unused warning
 
     return 0;

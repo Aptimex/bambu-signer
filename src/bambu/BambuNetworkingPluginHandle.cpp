@@ -23,6 +23,13 @@
 namespace Slic3r {
 namespace bambu {
 
+// Milliseconds since first call — for latency profiling (BAMBU_TIMING).
+static long tms() {
+    static auto t0 = std::chrono::steady_clock::now();
+    return (long)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+}
+
 // Plugin-image return-address frames recorded the first time the plugin pushes
 // the 'unsigned_studio' control message. Empty until that message is seen;
 // populated in the on_message callback below and read by the host tooling.
@@ -489,6 +496,7 @@ struct BambuNetworkingPluginHandle::Impl {
             agent = create_agent(cfg.log_dir);
             std::fprintf(stderr, "[plugin] ensure_started: create_agent('%s') "
                 "-> agent=%p\n", cfg.log_dir.c_str(), (void*)agent);
+            std::fprintf(stderr,"[t=%ldms] after create_agent\n",tms());
             std::fflush(stderr);
             if (!agent) return false;
         }
@@ -521,8 +529,8 @@ struct BambuNetworkingPluginHandle::Impl {
                 // is ready for SIGNED privileged commands. Log the control
                 // strings so the host can gate signing on them.
                 if (msg.size() < 64 && msg.find('{') == std::string::npos) {
-                    std::fprintf(stderr, "[plugin-msg] control dev=%s msg='%s'\n",
-                                 dev_id.c_str(), msg.c_str());
+                    std::fprintf(stderr, "[t=%ldms][plugin-msg] control dev=%s msg='%s'\n",
+                                 tms(), dev_id.c_str(), msg.c_str());
                     std::fflush(stderr);
                 }
 #if defined(_WIN32)
@@ -708,7 +716,7 @@ struct BambuNetworkingPluginHandle::Impl {
 
         int start_rc = start ? start(agent) : -999;
         std::fprintf(stderr,
-            "[plugin] start rc=%d login=%d server_connected=%d\n",
+            "[t=%ldms][plugin] start rc=%d login=%d server_connected=%d\n", tms()+0*0,
             start_rc,
             is_user_login ? int(is_user_login(agent)) : -1,
             is_server_connected ? int(is_server_connected(agent)) : -1);
@@ -930,8 +938,8 @@ int BambuNetworkingPluginHandle::connect_printer(const std::string& dev_id,
     if (!m_impl->connect_printer)  return -2;
     int rc = m_impl->connect_printer(m_impl->agent, dev_id, dev_ip,
                                    username, password, use_ssl);
-    std::fprintf(stderr, "[plugin] connect_printer(dev=%s ip=%s user=%s ssl=%d) rc=%d\n",
-                 dev_id.c_str(), dev_ip.c_str(), username.c_str(), (int)use_ssl, rc);
+    std::fprintf(stderr, "[t=%ldms][plugin] connect_printer(dev=%s ip=%s user=%s ssl=%d) rc=%d\n",
+                 tms(), dev_id.c_str(), dev_ip.c_str(), username.c_str(), (int)use_ssl, rc);
     return rc;
 }
 
