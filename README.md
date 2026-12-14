@@ -151,9 +151,20 @@ curl -d '{"print":{"command":"gcode_line","param":"G28\n"}}' http://127.0.0.1:82
 
 Errors return `{"error": "<reason>"}` with status 400 (bad payload), 503 (signer unreachable) or 504 (signing timed out). `GET /health` returns 200 when the signer service is reachable.
 
+### Certs and CRL
+
+`GET /certs` and `GET /crl` return the certificate chain and CRL for the plugin's key, as PEM (see [Bootstrapping](#bootstrapping)). They're read from `chain.pem` and `crl.pem` in `--certs-dir` (default `./certs`, env `CERTS_DIR`), and return 404 if the file isn't there. The Docker image fetches them at build time; for a native install, run `make certs` first:
+```bash
+make certs
+
+# Query them over REST interface
+curl http://127.0.0.1:8253/certs
+curl http://127.0.0.1:8253/crl
+```
+
 ## Docker
 
-Docker Compose builds the image from source, fetches and verifies the plugin, applies the privileges the plugin's anti-debug checks need to run, and publishes both service ports on `127.0.0.1` on your host:
+Docker Compose builds the image from source, fetches and verifies the plugin, fetches the plugin key's certificate chain and CRL, applies the privileges the plugin's anti-debug checks need to run, and publishes both service ports on `127.0.0.1` on your host:
 
 ```bash
 docker compose up -d --build
@@ -209,12 +220,15 @@ curl -s -H 'X-BBL-OS-Type: linux' 'https://api.bambulab.com/v1/iot-service/api/s
 
 ### Bootstrapping
 
-Other projects that incorporate this one may require you to provide a copy of the public certificate and CRL associated with key contained in the plugin. You can obtain that info for this plugin with this command:
+Other projects that incorporate this one may require you to provide a copy of the public certificate and CRL associated with key contained in the plugin. The REST interface serves them at `GET /certs` (the full chain: leaf, intermediate and root) and `GET /crl`.
+
+They come from Bambu's API. The Docker build and `make certs` both fetch them from this URL, which is set as `CERTS_URL` in the `Dockerfile` and `Makefile`:
 ```bash
 curl https://api.bambulab.com/v1/iot-service/api/user/applications/GLOF3813734089-c0cf542a0000/status | jq .
 ```
+The response's `cert` field is the chain, and `crl` is a list of CRLs.
 
-The data returned by that endpoint may be specific to the plugin that was tested; if other plugins have a different embedded key then they will have a different cert available at a different endpoint. The returned data should be valid until the returned certificate expires, so you should only need to get a copy of this data once and then just replay it for bootstrapping until a newer cert is needed.
+The data returned by that endpoint may be specific to the plugin that was tested; if other plugins have a different embedded key then they will have a different cert available at a different endpoint, and `CERTS_URL` must be changed to match. The certificate should be valid until it expires (CRL expiration currently isn't checked by printers), so you should only need to get a copy of it once and then just replay it for bootstrapping until a newer cert is needed. The Docker image keeps the copy fetched when it was built; rebuild with `docker compose build --no-cache` to fetch a new one.
 
 These files are required because printers won't trust signatures until they have been "bootstrapped" with a Bambu-signed certificate for the associated key, plus a signed CRL. The actual bootstrapping process is outside the scope of this project. You can find more information about bootstrapping at https://github.com/ClusterM/open-bamboo-networking/tree/master/research if you're curious.
 

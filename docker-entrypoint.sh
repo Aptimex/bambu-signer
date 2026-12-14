@@ -32,7 +32,7 @@ pids+=($!)
 
 if [ "$REST_ENABLED" != "0" ]; then
     python3 "$APP_DIR/rest_server.py" --host 0.0.0.0 --port "$REST_PORT" \
-        --signer "127.0.0.1:$SIGNER_PORT" &
+        --signer "127.0.0.1:$SIGNER_PORT" --certs-dir "$APP_DIR/certs" &
     pids+=($!)
 fi
 

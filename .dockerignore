@@ -10,3 +10,4 @@ src/*_embed.h
 src/bambu_slicer_key_saver
 **/*.bin
 log
+certs/

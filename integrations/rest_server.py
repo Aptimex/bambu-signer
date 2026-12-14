@@ -29,6 +29,17 @@ POST /sign[?format=signed|full|plain]
 
 GET /health
     200 {"status": "ok"} if the signer service accepts connections, else 503.
+
+GET /certs
+    application/x-pem-file: the certificate chain (leaf + intermediate + root)
+    for the key the plugin signs with. Printers must be given this chain and the
+    CRL in an app_cert_install command before they trust its signatures.
+
+GET /crl
+    application/x-pem-file: the CRL that goes with /certs.
+
+    Both are read from --certs-dir (chain.pem and crl.pem); the Docker image
+    fetches them at build time. 404 if the file is not there.
 """
 
 import argparse
@@ -43,6 +54,8 @@ from urllib.parse import parse_qs, urlsplit
 MAX_BODY = 1 << 20          # 1 MiB
 SIGNER_TIMEOUT = 20.0       # the service itself gives up after 15s
 FORMATS = ("signed", "full", "plain")
+# GET path -> file in --certs-dir.
+CERT_FILES = {"/certs": "chain.pem", "/crl": "crl.pem"}
 
 
 class SignerError(Exception):
@@ -119,6 +132,7 @@ def compact_payload(body):
 class Handler(BaseHTTPRequestHandler):
     server_version = "bambu-signer-rest/1"
     signer: SignerClient  # set in main()
+    certs_dir: str        # set in main()
 
     def log_request(self, code="-", size="-"):
         # Successful health probes (e.g. the Docker HEALTHCHECK) would flood the log.
@@ -140,13 +154,26 @@ class Handler(BaseHTTPRequestHandler):
             self._send(status, json.dumps({"error": reason}) + "\n", "application/json")
 
     def do_GET(self):
-        if urlsplit(self.path).path != "/health":
+        path = urlsplit(self.path).path
+        if path in CERT_FILES:
+            return self._send_cert_file(CERT_FILES[path])
+        if path != "/health":
             return self._error(404, "not found")
         try:
             self.signer.ping()
         except SignerError as e:
             return self._error(e.status, e.reason)
         self._send(200, '{"status":"ok"}\n', "application/json")
+
+    def _send_cert_file(self, name):
+        # Read on every request: the files are small, and replacing them
+        # then takes effect without a restart.
+        try:
+            with open(os.path.join(self.certs_dir, name), encoding="utf-8") as f:
+                pem = f.read()
+        except OSError:
+            return self._error(404, f"{name} is not available on this signer")
+        self._send(200, pem, "application/x-pem-file")
 
     def do_POST(self):
         url = urlsplit(self.path)
@@ -207,9 +234,13 @@ def main():
     ap.add_argument("--signer", default=os.environ.get("SIGNER_ADDR", "127.0.0.1:4253"),
                     help="host:port of the --serve-tcp service (default 127.0.0.1:4253, "
                          "env SIGNER_ADDR)")
+    ap.add_argument("--certs-dir", default=os.environ.get("CERTS_DIR", "certs"),
+                    help="directory holding chain.pem and crl.pem, served at GET /certs "
+                         "and GET /crl (default ./certs, env CERTS_DIR)")
     args = ap.parse_args()
 
     Handler.signer = SignerClient(*parse_hostport(args.signer))
+    Handler.certs_dir = args.certs_dir
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"bambu-signer REST listening on http://{args.host}:{args.port} "
           f"-> signer {args.signer}", file=sys.stderr)
